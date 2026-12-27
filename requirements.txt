@@ -3,3 +3,4 @@ gradio==5.23.1
 yt-dlp[default]
 faster-whisper==1.1.1
 requests
+
