@@ -1,0 +1,3 @@
+gradio==5.23.1
+yt-dlp
+faster-whisper==1.1.1
