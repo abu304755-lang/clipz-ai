@@ -1,3 +1,4 @@
+
 import os
 import re
 import subprocess
@@ -8,67 +9,109 @@ import gradio as gr
 import yt_dlp
 from faster_whisper import WhisperModel
 
+
 APP_DIR = Path("/tmp/clipz_ai")
 APP_DIR.mkdir(exist_ok=True)
 
-MAX_MINUTES = int(os.getenv("MAX_VIDEO_MINUTES", "60"))
+MAX_MINUTES = int(os.getenv("MAX_VIDEO_MINUTES", "20"))
 MAX_CLIPS = 5
 MODEL_SIZE = os.getenv("WHISPER_MODEL", "tiny")
 
 
 def run(cmd):
-    p = subprocess.run(
+    process = subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
-    if p.returncode != 0:
-        raise RuntimeError(p.stdout[-5000:])
-    return p.stdout
+
+    if process.returncode != 0:
+        raise RuntimeError(process.stdout[-5000:])
+
+    return process.stdout
 
 
 def valid_url(url):
-    pattern = r"^https?://(www\.)?(youtube\.com|youtu\.be|m\.youtube\.com|twitch\.tv)/"
+    pattern = (
+        r"^https?://(www\.)?"
+        r"(youtube\.com|youtu\.be|m\.youtube\.com|twitch\.tv)/"
+    )
     return bool(re.match(pattern, (url or "").strip(), re.I))
 
 
 def download_video(url, workdir):
     if not valid_url(url):
-        raise ValueError("Paste a valid public YouTube or Twitch VOD URL.")
+        raise ValueError(
+            "Please enter a valid public YouTube or Twitch video URL."
+        )
 
     opts = {
         "outtmpl": str(workdir / "source.%(ext)s"),
-        "format": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
-        "merge_output_format": "mp4",
+        "format": "best[height<=720]/best",
         "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "socket_timeout": 25,
-        "retries": 2,
+        "quiet": False,
+        "no_warnings": False,
+        "socket_timeout": 60,
+        "retries": 3,
+        "continuedl": True,
+        "overwrites": True,
+        "merge_output_format": "mp4",
         "match_filter": yt_dlp.utils.match_filter_func(
             f"duration <= {MAX_MINUTES * 60}"
         ),
     }
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
 
-    candidates = [
-        p for p in workdir.glob("source.*")
-        if p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")
-    ]
-    if not candidates:
+            possible_files = []
+
+            for item in info.get("requested_downloads", []):
+                filepath = item.get("filepath")
+                if filepath:
+                    possible_files.append(Path(filepath))
+
+            possible_files.append(Path(ydl.prepare_filename(info)))
+
+        possible_files.extend(workdir.glob("source.*"))
+
+        for path in possible_files:
+            if (
+                path.exists()
+                and path.is_file()
+                and path.stat().st_size > 0
+                and path.suffix.lower() in (
+                    ".mp4", ".mkv", ".webm", ".mov", ".ts"
+                )
+            ):
+                return (
+                    path,
+                    info.get("title", "video"),
+                    info.get("duration", 0),
+                )
+
+        found = [p.name for p in workdir.iterdir() if p.is_file()]
+
         raise RuntimeError(
-            "The video could not be downloaded or the platform did not provide "
-            "a compatible format."
+            "Download finished but no supported video file was found. "
+            f"Files found: {found}"
         )
 
-    return candidates[0], info.get("title", "video"), info.get("duration", 0)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Video download failed: {str(exc)}"
+        ) from exc
 
 
 def transcribe(video):
-    model = WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8")
+    model = WhisperModel(
+        MODEL_SIZE,
+        device="cpu",
+        compute_type="int8",
+    )
+
     segments, info = model.transcribe(
         str(video),
         vad_filter=True,
@@ -76,40 +119,56 @@ def transcribe(video):
     )
 
     rows = []
+
     for segment in segments:
         txt = (segment.text or "").strip()
+
         if txt:
             rows.append({
                 "start": float(segment.start),
                 "end": float(segment.end),
                 "text": txt,
             })
+
     return rows
 
 
 def make_candidates(rows, duration, clip_len=35):
-    # Sliding windows every 12 seconds; score transcript excitement and speech density.
     windows = []
     start = 0.0
 
     while start < max(0, duration - 5):
         end = min(start + clip_len, duration)
+
         parts = [
             row for row in rows
             if row["end"] > start and row["start"] < end
         ]
+
         text = " ".join(row["text"] for row in parts).strip()
 
         if len(text.split()) >= 12:
             words = re.findall(r"[A-Za-z']+", text.lower())
-            excitement = sum(word in {
-                "wow", "what", "bro", "no", "oh", "damn", "crazy",
-                "insane", "wait", "lets", "let's", "omg", "nah",
-                "yes", "yeah", "run", "help", "screaming", "laughing",
-            } for word in words)
+
+            excitement = sum(
+                word in {
+                    "wow", "what", "bro", "no", "oh", "damn",
+                    "crazy", "insane", "wait", "lets", "let's",
+                    "omg", "nah", "yes", "yeah", "run", "help",
+                    "screaming", "laughing",
+                }
+                for word in words
+            )
+
             punctuation = text.count("!") + text.count("?")
             density = min(len(words) / max(clip_len, 1), 4)
-            score = excitement * 1.7 + punctuation * 1.2 + density * 2
+
+            score = (
+                excitement * 1.7
+                + punctuation * 1.2
+                + density * 2
+            )
+
             windows.append((score, start, end, text))
 
         start += 12
@@ -117,11 +176,16 @@ def make_candidates(rows, duration, clip_len=35):
     windows.sort(reverse=True, key=lambda item: item[0])
 
     chosen = []
+
     for item in windows:
         _, start, end, _ = item
-        if all(end <= chosen_start or start >= chosen_end
-               for _, chosen_start, chosen_end, _ in chosen):
+
+        if all(
+            end <= chosen_start or start >= chosen_end
+            for _, chosen_start, chosen_end, _ in chosen
+        ):
             chosen.append(item)
+
         if len(chosen) >= MAX_CLIPS:
             break
 
@@ -132,6 +196,7 @@ def ass_time(seconds):
     hours = int(seconds // 3600)
     minutes = int((seconds % 3600) // 60)
     secs = seconds % 60
+
     return f"{hours}:{minutes:02d}:{secs:05.2f}"
 
 
@@ -152,9 +217,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
     lines = [header]
+
     for row in rows:
         caption_start = max(0, row["start"] - start)
         caption_end = min(end - start, row["end"] - start)
+
         if caption_end <= caption_start:
             continue
 
@@ -164,9 +231,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             .replace("}", "")
             .replace("\n", " ")
         )
+
         lines.append(
-            f"Dialogue: 0,{ass_time(caption_start)},{ass_time(caption_end)},"
-            f"Default,,0,0,0,,{caption}\n"
+            f"Dialogue: 0,{ass_time(caption_start)},"
+            f"{ass_time(caption_end)},Default,,0,0,0,,{caption}\n"
         )
 
     path.write_text("".join(lines), encoding="utf-8")
@@ -177,10 +245,16 @@ def render_clip(video, rows, start, end, idx, outdir):
     write_ass(rows, start, end, ass_file)
 
     output = outdir / f"clip_{idx}.mp4"
-    vf = f"scale=-2:1280,crop=720:1280,ass={ass_file.as_posix()}"
+
+    vf = (
+        "scale=720:1280:force_original_aspect_ratio=increase,"
+        "crop=720:1280,"
+        f"ass={ass_file.as_posix()}"
+    )
 
     run([
-        "ffmpeg", "-y",
+        "ffmpeg",
+        "-y",
         "-ss", str(start),
         "-i", str(video),
         "-t", str(end - start),
@@ -200,84 +274,119 @@ def render_clip(video, rows, start, end, idx, outdir):
 
 def process(url, consent, progress=gr.Progress()):
     if not consent:
-        raise gr.Error("Please confirm you have permission to use this video.")
+        raise gr.Error(
+            "Please confirm that you have permission to use this video."
+        )
+
     if not (url or "").strip():
-        raise gr.Error("Paste a YouTube or Twitch VOD link.")
+        raise gr.Error("Please paste a video link.")
 
     workdir = Path(tempfile.mkdtemp(prefix="clipz_"))
 
     try:
-        progress(0.05, desc="Checking link and downloading video…")
-        video, title, duration = download_video(url.strip(), workdir)
+        progress(0.05, desc="Checking link and downloading video...")
+
+        video, title, duration = download_video(
+            url.strip(),
+            workdir,
+        )
 
         if duration and duration > MAX_MINUTES * 60:
             raise gr.Error(
-                f"This demo is limited to {MAX_MINUTES} minutes per video."
+                f"This demo is limited to {MAX_MINUTES} minutes."
             )
 
-        progress(0.28, desc="Transcribing audio for highlight detection…")
+        progress(0.28, desc="Transcribing audio...")
+
         rows = transcribe(video)
+
         if not rows:
             raise gr.Error("No speech was detected in this video.")
 
-        progress(0.60, desc="Finding exciting moments…")
-        actual_duration = duration or max(row["end"] for row in rows)
+        progress(0.60, desc="Finding exciting moments...")
+
+        actual_duration = duration or max(
+            row["end"] for row in rows
+        )
+
         picks = make_candidates(rows, actual_duration)
 
         if not picks:
             raise gr.Error(
-                "No suitable highlight windows found. Try a video with clear speech."
+                "No suitable highlights found. Try a video with clear speech."
             )
 
         outputs = []
+
         for i, (_, start, end, _) in enumerate(picks, 1):
             progress(
                 0.60 + 0.08 * i,
-                desc=f"Rendering clip {i}/{len(picks)} with captions…",
+                desc=f"Rendering clip {i}/{len(picks)}...",
             )
+
             outputs.append(
-                render_clip(video, rows, start, end, i, workdir)
+                render_clip(
+                    video,
+                    rows,
+                    start,
+                    end,
+                    i,
+                    workdir,
+                )
             )
 
         return (
             [str(path) for path in outputs],
-            f"Finished: {len(outputs)} clips from “{title}”. "
+            f"Finished: {len(outputs)} clips from '{title}'. "
             "Captions are burned in.",
         )
 
     except gr.Error:
         raise
+
     except Exception as exc:
-        raise gr.Error(f"Could not create clips: {exc}")
+        raise gr.Error(
+            f"Could not create clips: {str(exc)}"
+        )
 
 
 with gr.Blocks(
     title="Clipz AI",
     theme=gr.themes.Soft(primary_hue="purple"),
 ) as demo:
+
     gr.Markdown(
         "# ✂️ CLIPZ AI\n"
-        "Paste a public YouTube or Twitch VOD link. Clipz will transcribe it, "
-        "rank likely highlights, add captions and render vertical MP4 clips."
+        "Turn authorized video links into automatic highlight clips."
     )
+
     gr.Markdown(
-        f"**Demo limits:** up to {MAX_MINUTES} minutes per source video, "
-        f"up to {MAX_CLIPS} clips. Processing may be slow on free CPU hosting."
+        f"**Demo limits:** {MAX_MINUTES} minutes per video, "
+        f"up to {MAX_CLIPS} clips. Free hosting may be slow."
     )
 
     url = gr.Textbox(
         label="YouTube or Twitch VOD link",
-        placeholder="https://www.youtube.com/watch?v=… or "
-                    "https://www.twitch.tv/videos/…",
+        placeholder="Paste a public video link here",
     )
+
     consent = gr.Checkbox(
-        label="I own this video or have permission to download, edit and publish clips from it."
+        label=(
+            "I own this video or have permission to download, "
+            "edit and publish clips from it."
+        )
     )
-    go = gr.Button("Generate my clips", variant="primary")
+
+    go = gr.Button(
+        "Generate my clips",
+        variant="primary",
+    )
+
     gallery = gr.Files(
         label="Download your vertical MP4 clips",
         file_count="multiple",
     )
+
     status = gr.Markdown()
 
     go.click(
@@ -287,11 +396,11 @@ with gr.Blocks(
     )
 
     gr.Markdown(
-        "Note: Highlight detection is an automatic transcript-based estimate, "
-        "not a guarantee of the funniest moments. Some videos may be unavailable "
-        "due to platform restrictions, age gates, region limits or creator settings. "
+        "Some videos cannot be downloaded because of platform "
+        "restrictions, creator settings, or hosting limitations. "
         "Use only videos you have rights to use."
     )
+
 
 demo.queue(max_size=2).launch(
     server_name="0.0.0.0",
