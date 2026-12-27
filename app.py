@@ -1,6 +1,7 @@
 
 import os
 import re
+import gc
 import subprocess
 import tempfile
 import textwrap
@@ -19,11 +20,10 @@ APP_DIR.mkdir(parents=True, exist_ok=True)
 MAX_MINUTES = int(os.getenv("MAX_VIDEO_MINUTES", "20"))
 MAX_CLIPS = 5
 CLIP_SECONDS = 30
+CHUNK_SECONDS = 60
 MODEL_SIZE = os.getenv("WHISPER_MODEL", "tiny")
 
-VIDEO_EXTENSIONS = {
-    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"
-}
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
 
 _whisper_model = None
 
@@ -35,29 +35,41 @@ def valid_url(url):
 
     allowed = (
         "youtube.com/",
-        "www.youtube.com/",
-        "m.youtube.com/",
         "youtu.be/",
         "twitch.tv/",
-        "www.twitch.tv/",
     )
 
-    return url.startswith(("https://", "http://")) and any(
-        domain in url for domain in allowed
+    return (
+        url.startswith(("https://", "http://"))
+        and any(domain in url for domain in allowed)
     )
+
+
+# ---------------- COMMAND HELPER ----------------
+
+def run_command(command, error_message):
+    result = subprocess.run(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            error_message + ": " + result.stderr[-1200:]
+        )
 
 
 # ---------------- VIDEO DOWNLOAD ----------------
 
 def download_video(url, workdir):
     if not valid_url(url):
-        raise ValueError(
-            "Enter a valid public YouTube or Twitch video URL."
-        )
+        raise ValueError("Enter a valid public YouTube or Twitch URL.")
 
     options = {
         "outtmpl": str(workdir / "source.%(ext)s"),
-        "format": "best[height<=720]/best",
+        "format": "best[height<=480]/best[height<=720]/best",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": False,
@@ -74,9 +86,10 @@ def download_video(url, workdir):
             info = ydl.extract_info(url, download=False)
 
             duration = info.get("duration")
+
             if duration and duration > MAX_MINUTES * 60:
                 raise ValueError(
-                    f"Video is too long. Maximum allowed is {MAX_MINUTES} minutes."
+                    f"Video is too long. Maximum is {MAX_MINUTES} minutes."
                 )
 
             ydl.download([url])
@@ -93,9 +106,7 @@ def download_video(url, workdir):
                     "Download finished but no supported video file was found."
                 )
 
-            video = max(files, key=lambda p: p.stat().st_size)
-
-            return video, info.get("title", "video")
+            return max(files, key=lambda p: p.stat().st_size), info.get("title", "video")
 
     except Exception as exc:
         raise RuntimeError(
@@ -108,8 +119,7 @@ def download_video(url, workdir):
 def get_duration(video):
     result = subprocess.run(
         [
-            "ffprobe",
-            "-v", "error",
+            "ffprobe", "-v", "error",
             "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1",
             str(video),
@@ -119,12 +129,12 @@ def get_duration(video):
     )
 
     if result.returncode != 0:
-        raise RuntimeError("Could not read the video duration.")
+        raise RuntimeError("Could not read video duration.")
 
     return float(result.stdout.strip())
 
 
-# ---------------- TRANSCRIPTION ----------------
+# ---------------- WHISPER MODEL ----------------
 
 def get_whisper():
     global _whisper_model
@@ -134,41 +144,76 @@ def get_whisper():
             MODEL_SIZE,
             device="cpu",
             compute_type="int8",
-            cpu_threads=2,
+            cpu_threads=1,
             num_workers=1,
         )
 
     return _whisper_model
 
 
-def transcribe(video):
+# ---------------- LOW-MEMORY TRANSCRIPTION ----------------
+
+def transcribe_in_chunks(video, workdir):
     model = get_whisper()
 
-    segments, info = model.transcribe(
-        str(video),
-        vad_filter=True,
-        beam_size=1,
-        language=None,
+    audio_dir = workdir / "audio_chunks"
+    audio_dir.mkdir(exist_ok=True)
+
+    pattern = audio_dir / "chunk_%03d.wav"
+
+    run_command(
+        [
+            "ffmpeg", "-y",
+            "-threads", "1",
+            "-i", str(video),
+            "-vn",
+            "-ac", "1",
+            "-ar", "16000",
+            "-c:a", "pcm_s16le",
+            "-f", "segment",
+            "-segment_time", str(CHUNK_SECONDS),
+            "-reset_timestamps", "1",
+            str(pattern),
+        ],
+        "Could not extract audio"
     )
 
-    results = []
+    audio_files = sorted(audio_dir.glob("chunk_*.wav"))
 
-    for segment in segments:
-        text = segment.text.strip()
+    if not audio_files:
+        raise RuntimeError("No audio was found in this video.")
 
-        if text:
-            results.append({
-                "start": float(segment.start),
-                "end": float(segment.end),
-                "text": text,
-            })
+    all_segments = []
 
-    if not results:
-        raise RuntimeError(
-            "No speech was detected. Try a video with clear spoken audio."
+    for index, audio_file in enumerate(audio_files):
+        offset = index * CHUNK_SECONDS
+
+        segments, info = model.transcribe(
+            str(audio_file),
+            beam_size=1,
+            vad_filter=True,
         )
 
-    return results
+        for segment in segments:
+            caption = segment.text.strip()
+
+            if caption:
+                all_segments.append({
+                    "start": float(segment.start) + offset,
+                    "end": float(segment.end) + offset,
+                    "text": caption,
+                })
+
+        del segments
+        audio_file.unlink(missing_ok=True)
+        gc.collect()
+
+    if not all_segments:
+        raise RuntimeError(
+            "No speech detected. Try a video with clear spoken audio."
+        )
+
+    return all_segments
 
 
 # ---------------- HIGHLIGHT DETECTION ----------------
@@ -206,12 +251,7 @@ def make_candidates(segments, duration):
     if duration <= clip_length:
         return [(0, duration)]
 
-    ranked = sorted(
-        segments,
-        key=score_segment,
-        reverse=True,
-    )
-
+    ranked = sorted(segments, key=score_segment, reverse=True)
     chosen = []
 
     for segment in ranked:
@@ -224,7 +264,6 @@ def make_candidates(segments, duration):
 
         end = start + clip_length
 
-        # Avoid selecting nearly identical clips.
         overlaps = any(
             abs(start - old_start) < clip_length * 0.75
             for old_start, old_end in chosen
@@ -242,7 +281,7 @@ def make_candidates(segments, duration):
     return sorted(chosen)
 
 
-# ---------------- SUBTITLE FILE ----------------
+# ---------------- SUBTITLES ----------------
 
 def ass_time(seconds):
     seconds = max(0, seconds)
@@ -291,12 +330,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         caption = clean_caption(segment["text"])
         caption = "\\N".join(textwrap.wrap(caption, width=35))
 
-        relative_start = start - clip_start
-        relative_end = end - clip_start
-
         lines.append(
-            f"Dialogue: 0,{ass_time(relative_start)},"
-            f"{ass_time(relative_end)},Default,,0,0,0,,{caption}\n"
+            f"Dialogue: 0,{ass_time(start - clip_start)},"
+            f"{ass_time(end - clip_start)},Default,,0,0,0,,{caption}\n"
         )
 
     output.write_text("".join(lines), encoding="utf-8")
@@ -307,12 +343,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 def render_clip(video, segments, start, end, output, workdir, number):
     subtitle_file = workdir / f"captions_{number}.ass"
 
-    write_ass(
-        segments,
-        start,
-        end,
-        subtitle_file,
-    )
+    write_ass(segments, start, end, subtitle_file)
 
     duration = end - start
 
@@ -323,14 +354,16 @@ def render_clip(video, segments, start, end, output, workdir, number):
     )
 
     command = [
-        "ffmpeg",
-        "-y",
+        "ffmpeg", "-y",
+        "-threads", "1",
+        "-filter_threads", "1",
         "-ss", str(start),
         "-i", str(video),
         "-t", str(duration),
         "-vf", video_filter,
         "-c:v", "libx264",
         "-preset", "ultrafast",
+        "-threads", "1",
         "-crf", "28",
         "-c:a", "aac",
         "-b:a", "96k",
@@ -338,17 +371,10 @@ def render_clip(video, segments, start, end, output, workdir, number):
         str(output),
     ]
 
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-    )
+    run_command(command, "FFmpeg could not create a clip")
 
-    if result.returncode != 0 or not output.exists():
-        raise RuntimeError(
-            "FFmpeg could not create a clip: "
-            + result.stderr[-1800:]
-        )
+    if not output.exists() or output.stat().st_size == 0:
+        raise RuntimeError("The clip file was not created.")
 
     return output
 
@@ -364,17 +390,13 @@ def process_video(url, permission):
     url = (url or "").strip()
 
     if not valid_url(url):
-        raise gr.Error("Please enter a valid YouTube or Twitch URL.")
+        raise gr.Error("Enter a valid YouTube or Twitch URL.")
 
-    workdir = Path(
-        tempfile.mkdtemp(prefix="job_", dir=APP_DIR)
-    )
+    workdir = Path(tempfile.mkdtemp(prefix="job_", dir=APP_DIR))
 
     try:
-        status = "Downloading video..."
         video, title = download_video(url, workdir)
 
-        status = "Checking video duration..."
         duration = get_duration(video)
 
         if duration > MAX_MINUTES * 60:
@@ -385,13 +407,12 @@ def process_video(url, permission):
         if duration < 5:
             raise RuntimeError("The video is too short.")
 
-        status = "Finding highlights and creating captions..."
-        segments = transcribe(video)
+        segments = transcribe_in_chunks(video, workdir)
 
         candidates = make_candidates(segments, duration)
 
         if not candidates:
-            raise RuntimeError("No highlight clips could be found.")
+            raise RuntimeError("No highlights could be found.")
 
         output_files = []
 
@@ -409,6 +430,7 @@ def process_video(url, permission):
             )
 
             output_files.append(str(output))
+            gc.collect()
 
         return (
             output_files,
@@ -451,10 +473,7 @@ with gr.Blocks(title="Clipz AI") as app:
         value=False,
     )
 
-    create_button = gr.Button(
-        "✨ Create Clips",
-        variant="primary",
-    )
+    create_button = gr.Button("✨ Create Clips", variant="primary")
 
     result_message = gr.Markdown()
 
@@ -472,7 +491,7 @@ with gr.Blocks(title="Clipz AI") as app:
 
 if __name__ == "__main__":
     app.queue(
-        max_size=2,
+        max_size=1,
         default_concurrency_limit=1,
     )
 
