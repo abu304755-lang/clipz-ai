@@ -1,6 +1,7 @@
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -10,26 +11,27 @@ import yt_dlp
 from faster_whisper import WhisperModel
 
 
-APP_DIR = Path("/tmp/clipz_ai")
-APP_DIR.mkdir(exist_ok=True)
-
 MAX_MINUTES = int(os.getenv("MAX_VIDEO_MINUTES", "20"))
 MAX_CLIPS = 5
 MODEL_SIZE = os.getenv("WHISPER_MODEL", "tiny")
 
+VIDEO_EXTENSIONS = {
+    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"
+}
+
 
 def run(cmd):
-    process = subprocess.run(
+    p = subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
 
-    if process.returncode != 0:
-        raise RuntimeError(process.stdout[-5000:])
+    if p.returncode != 0:
+        raise RuntimeError(p.stdout[-5000:])
 
-    return process.stdout
+    return p.stdout
 
 
 def valid_url(url):
@@ -40,11 +42,21 @@ def valid_url(url):
     return bool(re.match(pattern, (url or "").strip(), re.I))
 
 
+def get_duration(video):
+    result = run([
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(video),
+    ])
+
+    return float(result.strip())
+
+
 def download_video(url, workdir):
     if not valid_url(url):
-        raise ValueError(
-            "Please enter a valid public YouTube or Twitch video URL."
-        )
+        raise ValueError("Please enter a valid public video URL.")
 
     opts = {
         "outtmpl": str(workdir / "source.%(ext)s"),
@@ -54,12 +66,7 @@ def download_video(url, workdir):
         "no_warnings": False,
         "socket_timeout": 60,
         "retries": 3,
-        "continuedl": True,
-        "overwrites": True,
         "merge_output_format": "mp4",
-        "match_filter": yt_dlp.utils.match_filter_func(
-            f"duration <= {MAX_MINUTES * 60}"
-        ),
     }
 
     try:
@@ -82,27 +89,40 @@ def download_video(url, workdir):
                 path.exists()
                 and path.is_file()
                 and path.stat().st_size > 0
-                and path.suffix.lower() in (
-                    ".mp4", ".mkv", ".webm", ".mov", ".ts"
-                )
+                and path.suffix.lower() in VIDEO_EXTENSIONS
             ):
-                return (
-                    path,
-                    info.get("title", "video"),
-                    info.get("duration", 0),
-                )
-
-        found = [p.name for p in workdir.iterdir() if p.is_file()]
+                return path, info.get("title", "video")
 
         raise RuntimeError(
-            "Download finished but no supported video file was found. "
-            f"Files found: {found}"
+            "The platform did not provide a downloadable video file."
         )
 
     except Exception as exc:
-        raise RuntimeError(
-            f"Video download failed: {str(exc)}"
-        ) from exc
+        raise RuntimeError(f"Download failed: {exc}") from exc
+
+
+def prepare_video(url, upload, workdir):
+    if upload:
+        original = Path(upload)
+
+        if not original.exists():
+            raise RuntimeError("Uploaded video file could not be found.")
+
+        if original.suffix.lower() not in VIDEO_EXTENSIONS:
+            raise RuntimeError(
+                "Unsupported file type. Please upload an MP4, "
+                "MOV, MKV, WEBM, AVI or M4V video."
+            )
+
+        destination = workdir / f"uploaded{original.suffix.lower()}"
+        shutil.copy2(original, destination)
+
+        return destination, original.name
+
+    if (url or "").strip():
+        return download_video(url.strip(), workdir)
+
+    raise ValueError("Please upload a video or paste a video link.")
 
 
 def transcribe(video):
@@ -272,44 +292,41 @@ def render_clip(video, rows, start, end, idx, outdir):
     return output
 
 
-def process(url, consent, progress=gr.Progress()):
+def process(url, upload, consent, progress=gr.Progress()):
     if not consent:
         raise gr.Error(
-            "Please confirm that you have permission to use this video."
+            "Please confirm you have permission to use this video."
         )
-
-    if not (url or "").strip():
-        raise gr.Error("Please paste a video link.")
 
     workdir = Path(tempfile.mkdtemp(prefix="clipz_"))
 
     try:
-        progress(0.05, desc="Checking link and downloading video...")
+        progress(0.05, desc="Preparing your video...")
 
-        video, title, duration = download_video(
-            url.strip(),
-            workdir,
-        )
+        video, title = prepare_video(url, upload, workdir)
 
-        if duration and duration > MAX_MINUTES * 60:
+        progress(0.15, desc="Checking video duration...")
+
+        duration = get_duration(video)
+
+        if duration <= 0:
+            raise RuntimeError("Could not read the video duration.")
+
+        if duration > MAX_MINUTES * 60:
             raise gr.Error(
-                f"This demo is limited to {MAX_MINUTES} minutes."
+                f"Video is too long. Maximum length is {MAX_MINUTES} minutes."
             )
 
-        progress(0.28, desc="Transcribing audio...")
+        progress(0.25, desc="Transcribing audio with AI...")
 
         rows = transcribe(video)
 
         if not rows:
             raise gr.Error("No speech was detected in this video.")
 
-        progress(0.60, desc="Finding exciting moments...")
+        progress(0.55, desc="Finding exciting moments...")
 
-        actual_duration = duration or max(
-            row["end"] for row in rows
-        )
-
-        picks = make_candidates(rows, actual_duration)
+        picks = make_candidates(rows, duration)
 
         if not picks:
             raise gr.Error(
@@ -320,8 +337,8 @@ def process(url, consent, progress=gr.Progress()):
 
         for i, (_, start, end, _) in enumerate(picks, 1):
             progress(
-                0.60 + 0.08 * i,
-                desc=f"Rendering clip {i}/{len(picks)}...",
+                0.55 + 0.09 * i,
+                desc=f"Creating clip {i}/{len(picks)}...",
             )
 
             outputs.append(
@@ -337,17 +354,14 @@ def process(url, consent, progress=gr.Progress()):
 
         return (
             [str(path) for path in outputs],
-            f"Finished: {len(outputs)} clips from '{title}'. "
-            "Captions are burned in.",
+            f"Finished! Created {len(outputs)} clips from {title}.",
         )
 
     except gr.Error:
         raise
 
     except Exception as exc:
-        raise gr.Error(
-            f"Could not create clips: {str(exc)}"
-        )
+        raise gr.Error(f"Could not create clips: {exc}")
 
 
 with gr.Blocks(
@@ -357,17 +371,26 @@ with gr.Blocks(
 
     gr.Markdown(
         "# ✂️ CLIPZ AI\n"
-        "Turn authorized video links into automatic highlight clips."
+        "Upload your video or paste an authorized video link. "
+        "Clipz AI finds highlights, adds captions and creates vertical clips."
     )
 
     gr.Markdown(
-        f"**Demo limits:** {MAX_MINUTES} minutes per video, "
+        f"**Limits:** {MAX_MINUTES} minutes per video, "
         f"up to {MAX_CLIPS} clips. Free hosting may be slow."
     )
 
+    upload = gr.File(
+        label="Upload a video from your phone",
+        file_types=["video"],
+        type="filepath",
+    )
+
+    gr.Markdown("**OR paste an authorized YouTube or Twitch link**")
+
     url = gr.Textbox(
-        label="YouTube or Twitch VOD link",
-        placeholder="Paste a public video link here",
+        label="Video link",
+        placeholder="Paste a public video URL here",
     )
 
     consent = gr.Checkbox(
@@ -383,7 +406,7 @@ with gr.Blocks(
     )
 
     gallery = gr.Files(
-        label="Download your vertical MP4 clips",
+        label="Your downloadable vertical MP4 clips",
         file_count="multiple",
     )
 
@@ -391,14 +414,14 @@ with gr.Blocks(
 
     go.click(
         process,
-        inputs=[url, consent],
+        inputs=[url, upload, consent],
         outputs=[gallery, status],
     )
 
     gr.Markdown(
-        "Some videos cannot be downloaded because of platform "
-        "restrictions, creator settings, or hosting limitations. "
-        "Use only videos you have rights to use."
+        "Use only footage you have rights to use. "
+        "Some external links may not be downloadable. "
+        "Processing is limited by the free server's memory and CPU."
     )
 
 
