@@ -6,6 +6,7 @@ import textwrap
 import tempfile
 import subprocess
 import traceback
+import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -50,6 +51,7 @@ def run_command(command):
 def valid_url(url):
     try:
         host = (urlparse(url.strip()).hostname or "").lower()
+
         return (
             host == "youtube.com"
             or host.endswith(".youtube.com")
@@ -205,12 +207,11 @@ def transcribe_video(video, job_dir, duration):
                 gc.collect()
 
     finally:
-        # Release Whisper before FFmpeg starts rendering.
         log("Unloading Whisper to free memory...")
         whisper_model = None
         gc.collect()
 
-    log("Transcription complete. Whisper unloaded.")
+    log("Transcription complete.")
 
     return all_segments
 
@@ -279,6 +280,7 @@ def find_highlights(segments, duration):
 
 def ass_time(seconds):
     value = int(seconds * 100)
+
     hours = value // 360000
     minutes = (value // 6000) % 60
     secs = (value // 100) % 60
@@ -288,12 +290,20 @@ def ass_time(seconds):
 
 
 def create_ass(segments, clip, output, source_width, source_height):
-    scale = min(WIDTH / source_width, HEIGHT / source_height)
-    displayed_height = source_height * scale
-    video_bottom = (HEIGHT - displayed_height) / 2 + displayed_height
+    scale = min(
+        WIDTH / source_width,
+        HEIGHT / source_height
+    )
 
-    # Captions sit above the bottom edge of the original video.
-    bottom_margin = max(48, int(HEIGHT - video_bottom + 45))
+    displayed_height = source_height * scale
+    video_bottom = (
+        (HEIGHT - displayed_height) / 2 + displayed_height
+    )
+
+    bottom_margin = max(
+        48,
+        int(HEIGHT - video_bottom + 45)
+    )
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -318,7 +328,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if end <= start:
             continue
 
-        text = re.sub(r"\s+", " ", segment["text"]).strip()
+        text = re.sub(
+            r"\s+",
+            " ",
+            segment["text"]
+        ).strip()
 
         wrapped = textwrap.wrap(
             text,
@@ -331,15 +345,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             continue
 
         caption = r"\N".join(wrapped[:2])
-        caption = caption.replace("{", r"\{").replace("}", r"\}")
+        caption = caption.replace("{", r"\{")
+        caption = caption.replace("}", r"\}")
 
         lines.append(
-            f"Dialogue: 0,{ass_time(start - clip['start'])},"
+            f"Dialogue: 0,"
+            f"{ass_time(start - clip['start'])},"
             f"{ass_time(end - clip['start'])},"
             f"Default,,0,0,0,,{caption}\n"
         )
 
-    output.write_text("".join(lines), encoding="utf-8")
+    output.write_text(
+        "".join(lines),
+        encoding="utf-8"
+    )
 
 
 def render_with_progress(command, duration):
@@ -366,11 +385,15 @@ def render_with_progress(command, duration):
         if line.startswith("out_time_ms="):
             try:
                 elapsed = int(line.split("=", 1)[1]) / 1000000
-                percent = min(100, int(elapsed / duration * 100))
+                percent = min(
+                    100,
+                    int(elapsed / duration * 100)
+                )
 
                 if percent >= last_percent + 5:
                     log(f"Rendering: {percent}%")
                     last_percent = percent
+
             except (ValueError, ZeroDivisionError):
                 pass
 
@@ -385,18 +408,31 @@ def render_with_progress(command, duration):
         )
 
 
-def render_clip(video, clip, segments, job_dir, number, sw, sh):
+def render_clip(
+    video,
+    clip,
+    segments,
+    job_dir,
+    number,
+    source_width,
+    source_height
+):
     output = job_dir / f"clip_{number}.mp4"
     subtitle = job_dir / f"captions_{number}.ass"
 
-    create_ass(segments, clip, subtitle, sw, sh)
+    create_ass(
+        segments,
+        clip,
+        subtitle,
+        source_width,
+        source_height
+    )
 
     subtitle_path = str(subtitle).replace("\\", "/")
     subtitle_path = subtitle_path.replace(":", r"\:")
     subtitle_path = subtitle_path.replace("'", r"\'")
     subtitle_path = subtitle_path.replace(",", r"\,")
 
-    # Keep the original video centered and visible.
     filters = (
         "[0:v]split=2[bg][fg];"
         "[bg]"
@@ -447,7 +483,43 @@ def render_clip(video, clip, segments, job_dir, number, sw, sh):
 
     log(f"Clip {number} completed.")
 
-    return str(output)
+    return output
+
+
+def create_zip(outputs, job_dir):
+    zip_path = job_dir / "ClipzAI_Clips.zip"
+
+    log("Creating ZIP download...")
+
+    # MP4 files are already compressed, so avoid expensive recompression.
+    with zipfile.ZipFile(
+        zip_path,
+        mode="w",
+        compression=zipfile.ZIP_STORED
+    ) as archive:
+
+        for index, clip_path in enumerate(outputs, start=1):
+            clip_path = Path(clip_path)
+
+            if not clip_path.exists():
+                raise RuntimeError(
+                    f"Clip {index} is missing before ZIP creation."
+                )
+
+            archive.write(
+                clip_path,
+                arcname=f"Clip_{index}.mp4"
+            )
+
+    if not zip_path.exists() or zip_path.stat().st_size == 0:
+        raise RuntimeError("ZIP file could not be created.")
+
+    log(
+        f"ZIP ready: {zip_path} "
+        f"({zip_path.stat().st_size} bytes)"
+    )
+
+    return zip_path
 
 
 def process_video(url, permission, progress=gr.Progress()):
@@ -459,7 +531,9 @@ def process_video(url, permission, progress=gr.Progress()):
     if not valid_url(url):
         raise gr.Error("Enter a valid YouTube or Twitch URL.")
 
-    job_dir = Path(tempfile.mkdtemp(prefix="job_", dir=APP_DIR))
+    job_dir = Path(
+        tempfile.mkdtemp(prefix="job_", dir=APP_DIR)
+    )
 
     try:
         progress(0.05, desc="Downloading video...")
@@ -468,10 +542,10 @@ def process_video(url, permission, progress=gr.Progress()):
 
         progress(0.20, desc="Checking video...")
 
-        sw, sh, duration = get_video_info(video)
+        source_width, source_height, duration = get_video_info(video)
 
         log(f"Processing: {title}")
-        log(f"Resolution: {sw}x{sh}")
+        log(f"Resolution: {source_width}x{source_height}")
         log(f"Duration: {duration:.1f} seconds")
 
         if duration <= 0:
@@ -485,23 +559,30 @@ def process_video(url, permission, progress=gr.Progress()):
 
         progress(0.30, desc="Transcribing audio...")
 
-        segments = transcribe_video(video, job_dir, duration)
+        segments = transcribe_video(
+            video,
+            job_dir,
+            duration
+        )
 
         progress(0.55, desc="Finding highlights...")
 
-        highlights = find_highlights(segments, duration)
+        highlights = find_highlights(
+            segments,
+            duration
+        )
 
         if not highlights:
             raise RuntimeError("No suitable highlights found.")
 
-        # Whisper has already been unloaded before this point.
+        # Whisper is unloaded before video rendering.
         gc.collect()
 
         outputs = []
 
         for index, clip in enumerate(highlights, start=1):
             progress(
-                0.55 + (index - 1) / len(highlights) * 0.40,
+                0.55 + (index - 1) / len(highlights) * 0.35,
                 desc=f"Rendering clip {index}/{len(highlights)}..."
             )
 
@@ -511,17 +592,28 @@ def process_video(url, permission, progress=gr.Progress()):
                 segments,
                 job_dir,
                 index,
-                sw,
-                sh
+                source_width,
+                source_height
             )
 
             outputs.append(output)
 
+        progress(0.93, desc="Packaging clips...")
+
+        zip_path = create_zip(
+            outputs,
+            job_dir
+        )
+
         progress(1.0, desc="Finished!")
 
-        log(f"Successfully created {len(outputs)} clips.")
+        log(f"Created {len(outputs)} clips successfully.")
 
-        return f"Created {len(outputs)} clips!", outputs
+        return (
+            f"Success! Created {len(outputs)} clips. "
+            "Download your ZIP file below.",
+            str(zip_path)
+        )
 
     except Exception as error:
         log("ERROR: " + str(error))
@@ -544,6 +636,7 @@ with gr.Blocks(title="Clipz AI") as demo:
         - Captions positioned inside the video
         - Original audio
         - Up to 5 clips
+        - One ZIP download
         """
     )
 
@@ -569,15 +662,16 @@ with gr.Blocks(title="Clipz AI") as demo:
         interactive=False
     )
 
-    clips = gr.Files(
-        label="Generated clips",
-        file_types=[".mp4"]
+    download_file = gr.File(
+        label="Download all clips",
+        file_types=[".zip"],
+        interactive=False
     )
 
     create_button.click(
         fn=process_video,
         inputs=[url_input, permission],
-        outputs=[status, clips]
+        outputs=[status, download_file]
     )
 
 
