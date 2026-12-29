@@ -2,8 +2,6 @@
 import os
 import re
 import gc
-import time
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -26,8 +24,9 @@ MAX_CLIPS = 5
 CLIP_SECONDS = 30
 MODEL_SIZE = os.getenv("WHISPER_MODEL", "tiny")
 
-DOWNLOAD_TIMEOUT = 20
-FRAGMENT_RETRIES = 5
+VIDEO_EXTENSIONS = {
+    ".mp4", ".mkv", ".webm", ".mov", ".ts", ".m4v"
+}
 
 os.environ["OMP_NUM_THREADS"] = "1"
 
@@ -75,11 +74,6 @@ def valid_url(url):
 
 
 def get_video_duration(video):
-    duration = video.get("duration")
-
-    if duration:
-        return float(duration)
-
     result = run_command([
         "ffprobe",
         "-v", "error",
@@ -92,12 +86,15 @@ def get_video_duration(video):
 
 
 # ==========================================
-# DOWNLOAD
+# DOWNLOAD VIDEO
 # ==========================================
 
 def download_video(url, job_dir, progress):
-    output_template = str(job_dir / "source.%(ext)s")
 
+    if not valid_url(url):
+        raise RuntimeError("Please enter a valid YouTube or Twitch URL.")
+
+    output_template = str(job_dir / "source.%(ext)s")
     last_percent = [-1]
 
     def download_hook(data):
@@ -122,7 +119,7 @@ def download_video(url, job_dir, progress):
                     )
 
                     progress(
-                        percent / 100,
+                        min(percent / 100, 1.0),
                         desc=f"Downloading video: {percent}%"
                     )
 
@@ -143,27 +140,18 @@ def download_video(url, job_dir, progress):
     options = {
         "format": "best[height<=480]/best[height<=720]/best",
         "outtmpl": output_template,
-
-        # Twitch / HLS reliability
-        "socket_timeout": DOWNLOAD_TIMEOUT,
+        "socket_timeout": 60,
         "retries": 5,
-        "fragment_retries": FRAGMENT_RETRIES,
+        "fragment_retries": 5,
         "extractor_retries": 3,
         "file_access_retries": 3,
-
-        # Avoid getting stuck forever on missing fragments
         "skip_unavailable_fragments": True,
-
-        # Keep resource usage low on Render
         "concurrent_fragment_downloads": 1,
-
         "continuedl": True,
         "noplaylist": True,
         "merge_output_format": "mp4",
-
         "progress_hooks": [download_hook],
         "match_filter": duration_filter,
-
         "quiet": False,
         "no_warnings": False,
         "overwrites": True,
@@ -171,48 +159,80 @@ def download_video(url, job_dir, progress):
 
     print("Starting video download...", flush=True)
 
+    candidates = []
+    title = "video"
+
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=True)
 
-    if not info:
-        raise RuntimeError("Could not retrieve video information.")
+        if not info:
+            raise RuntimeError("Could not retrieve video information.")
 
-    candidates = []
+        if isinstance(info, dict):
+            title = info.get("title", "video")
 
-    for item in info.get("requested_downloads", []):
-        filepath = item.get("filepath")
+            # Handle requested_downloads safely.
+            # Some yt-dlp versions return Path objects instead of dictionaries.
+            for item in info.get("requested_downloads", []) or []:
 
-        if filepath:
-            candidates.append(Path(filepath))
+                filepath = None
 
-    prepared = Path(ydl.prepare_filename(info))
-    candidates.append(prepared)
+                if isinstance(item, dict):
+                    filepath = (
+                        item.get("filepath")
+                        or item.get("_filename")
+                    )
 
-    # Look for the final merged video too
+                elif isinstance(item, (str, os.PathLike)):
+                    filepath = item
+
+                if filepath:
+                    candidates.append(Path(filepath))
+
+            # Also check yt-dlp's prepared filename.
+            try:
+                prepared = ydl.prepare_filename(info)
+
+                if prepared:
+                    candidates.append(Path(prepared))
+
+            except Exception as error:
+                print(
+                    f"Could not prepare filename: {error}",
+                    flush=True
+                )
+
+    # Check files created in the job folder.
     candidates.extend(job_dir.glob("source.*"))
 
-    video = None
+    # Remove duplicate paths while preserving order.
+    unique_candidates = []
 
     for candidate in candidates:
+        candidate = Path(candidate)
+
+        if candidate not in unique_candidates:
+            unique_candidates.append(candidate)
+
+    for candidate in unique_candidates:
+
         if (
             candidate.exists()
             and candidate.is_file()
-            and candidate.suffix.lower() in (
-                ".mp4", ".mkv", ".webm", ".mov", ".ts"
-            )
+            and candidate.stat().st_size > 0
+            and candidate.suffix.lower() in VIDEO_EXTENSIONS
             and not candidate.name.endswith(".part")
         ):
-            video = candidate
-            break
+            print(
+                f"Downloaded file: {candidate}",
+                flush=True
+            )
 
-    if video is None:
-        raise RuntimeError(
-            "Download ended, but no usable video file was found."
-        )
+            return candidate, title
 
-    print(f"Downloaded file: {video}", flush=True)
-
-    return video
+    raise RuntimeError(
+        "Download finished, but no usable video file was found."
+    )
 
 
 # ==========================================
@@ -220,6 +240,7 @@ def download_video(url, job_dir, progress):
 # ==========================================
 
 def extract_audio_chunks(video, job_dir):
+
     duration = get_video_duration(video)
 
     if duration > MAX_MINUTES * 60:
@@ -234,6 +255,7 @@ def extract_audio_chunks(video, job_dir):
     index = 0
 
     while start < duration:
+
         chunk_path = job_dir / f"audio_{index}.wav"
 
         run_command([
@@ -249,7 +271,10 @@ def extract_audio_chunks(video, job_dir):
             str(chunk_path)
         ])
 
-        if chunk_path.exists() and chunk_path.stat().st_size > 1000:
+        if (
+            chunk_path.exists()
+            and chunk_path.stat().st_size > 1000
+        ):
             chunks.append((chunk_path, start))
 
         start += chunk_length
@@ -263,6 +288,7 @@ def extract_audio_chunks(video, job_dir):
 # ==========================================
 
 def transcribe_video(chunks, progress):
+
     print("Loading Whisper model...", flush=True)
 
     model = WhisperModel(
@@ -276,6 +302,7 @@ def transcribe_video(chunks, progress):
     all_segments = []
 
     for index, (chunk_path, offset) in enumerate(chunks):
+
         print(
             f"Transcribing audio chunk {index + 1}/{len(chunks)}",
             flush=True
@@ -288,6 +315,7 @@ def transcribe_video(chunks, progress):
         )
 
         for segment in segments:
+
             text = segment.text.strip()
 
             if text:
@@ -324,11 +352,12 @@ KEYWORDS = [
 
 
 def find_highlights(segments, duration):
+
     candidates = []
 
     for segment in segments:
-        text = segment["text"].lower()
 
+        text = segment["text"].lower()
         score = 0
 
         for word in KEYWORDS:
@@ -341,7 +370,9 @@ def find_highlights(segments, duration):
         if len(text) > 35:
             score += 1
 
-        center = (segment["start"] + segment["end"]) / 2
+        center = (
+            segment["start"] + segment["end"]
+        ) / 2
 
         start = max(0, center - CLIP_SECONDS / 2)
         end = min(duration, start + CLIP_SECONDS)
@@ -363,6 +394,7 @@ def find_highlights(segments, duration):
     selected = []
 
     for candidate in candidates:
+
         overlap = any(
             abs(candidate["start"] - item["start"]) < 25
             for item in selected
@@ -381,7 +413,10 @@ def find_highlights(segments, duration):
             "score": 0
         }]
 
-    return sorted(selected, key=lambda item: item["start"])
+    return sorted(
+        selected,
+        key=lambda item: item["start"]
+    )
 
 
 # ==========================================
@@ -389,6 +424,7 @@ def find_highlights(segments, duration):
 # ==========================================
 
 def ass_time(seconds):
+
     hours = int(seconds // 3600)
     minutes = int((seconds % 3600) // 60)
     secs = seconds % 60
@@ -400,6 +436,7 @@ def ass_time(seconds):
 
 
 def clean_caption(text):
+
     text = text.replace("\\", "")
     text = text.replace("{", "")
     text = text.replace("}", "")
@@ -409,6 +446,7 @@ def clean_caption(text):
 
 
 def create_ass_file(segments, clip, path):
+
     header = """[Script Info]
 Title: Clipz AI Captions
 ScriptType: v4.00+
@@ -427,8 +465,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     lines = [header]
 
     for segment in segments:
-        start = max(segment["start"], clip["start"])
-        end = min(segment["end"], clip["end"])
+
+        start = max(
+            segment["start"],
+            clip["start"]
+        )
+
+        end = min(
+            segment["end"],
+            clip["end"]
+        )
 
         if end <= start:
             continue
@@ -451,14 +497,25 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             + "\n"
         )
 
-    path.write_text("".join(lines), encoding="utf-8")
+    path.write_text(
+        "".join(lines),
+        encoding="utf-8"
+    )
 
 
 # ==========================================
 # VERTICAL VIDEO RENDERING
 # ==========================================
 
-def render_clip(video, clip, segments, output_path, index, job_dir):
+def render_clip(
+    video,
+    clip,
+    segments,
+    output_path,
+    index,
+    job_dir
+):
+
     ass_path = job_dir / f"captions_{index}.ass"
 
     create_ass_file(
@@ -491,7 +548,10 @@ def render_clip(video, clip, segments, output_path, index, job_dir):
 
     length = clip["end"] - clip["start"]
 
-    print(f"Rendering clip {index}...", flush=True)
+    print(
+        f"Rendering clip {index}...",
+        flush=True
+    )
 
     run_command([
         "ffmpeg",
@@ -520,6 +580,7 @@ def render_clip(video, clip, segments, output_path, index, job_dir):
 # ==========================================
 
 def process_video(url, permission, progress=gr.Progress()):
+
     if not permission:
         raise gr.Error(
             "Please confirm that you own this video "
@@ -532,25 +593,43 @@ def process_video(url, permission, progress=gr.Progress()):
         )
 
     job_dir = Path(
-        tempfile.mkdtemp(prefix="job_", dir=str(APP_DIR))
+        tempfile.mkdtemp(
+            prefix="job_",
+            dir=str(APP_DIR)
+        )
     )
 
     try:
-        progress(0.02, desc="Starting Clipz AI...")
+
+        progress(
+            0.02,
+            desc="Starting Clipz AI..."
+        )
 
         print("NEW CLIPZ AI JOB", flush=True)
 
         # 1. Download
-        progress(0.05, desc="Downloading video...")
+        progress(
+            0.05,
+            desc="Downloading video..."
+        )
 
-        video = download_video(
+        video, title = download_video(
             url.strip(),
             job_dir,
             progress
         )
 
-        # 2. Audio
-        progress(0.55, desc="Extracting audio...")
+        print(
+            f"Processing video: {title}",
+            flush=True
+        )
+
+        # 2. Extract audio
+        progress(
+            0.55,
+            desc="Extracting audio..."
+        )
 
         chunks, duration = extract_audio_chunks(
             video,
@@ -562,8 +641,11 @@ def process_video(url, permission, progress=gr.Progress()):
                 "No audio could be extracted from this video."
             )
 
-        # 3. Transcription
-        progress(0.60, desc="Transcribing audio...")
+        # 3. Transcribe
+        progress(
+            0.60,
+            desc="Transcribing audio..."
+        )
 
         segments = transcribe_video(
             chunks,
@@ -575,24 +657,33 @@ def process_video(url, permission, progress=gr.Progress()):
                 "No speech was detected in the video."
             )
 
-        # 4. Highlights
-        progress(0.78, desc="Finding highlights...")
+        # 4. Find highlights
+        progress(
+            0.78,
+            desc="Finding highlights..."
+        )
 
         highlights = find_highlights(
             segments,
             duration
         )
 
-        # 5. Render clips
+        # 5. Create clips
         outputs = []
 
-        for index, clip in enumerate(highlights, start=1):
+        for index, clip in enumerate(
+            highlights,
+            start=1
+        ):
+
             progress(
                 0.80 + (index / len(highlights)) * 0.18,
                 desc=f"Creating clip {index}/{len(highlights)}..."
             )
 
-            output_path = job_dir / f"Clipz_AI_{index}.mp4"
+            output_path = (
+                job_dir / f"Clipz_AI_{index}.mp4"
+            )
 
             render_clip(
                 video,
@@ -604,12 +695,17 @@ def process_video(url, permission, progress=gr.Progress()):
             )
 
             outputs.append(str(output_path))
-
             gc.collect()
 
-        progress(1.0, desc="Finished!")
+        progress(
+            1.0,
+            desc="Finished!"
+        )
 
-        print("ALL CLIPS CREATED SUCCESSFULLY", flush=True)
+        print(
+            "ALL CLIPS CREATED SUCCESSFULLY",
+            flush=True
+        )
 
         return (
             f"Success! Created {len(outputs)} clips.",
@@ -617,6 +713,7 @@ def process_video(url, permission, progress=gr.Progress()):
         )
 
     except Exception as error:
+
         print(
             f"CLIPZ AI ERROR: {error}",
             flush=True
@@ -639,7 +736,8 @@ with gr.Blocks(
     gr.Markdown(
         """
         # 🎬 Clipz AI
-        ### Turn your videos into automatic viral-style clips.
+
+        ### Turn your videos into automatic clips.
 
         Paste a YouTube or Twitch video link.
         """
@@ -648,7 +746,7 @@ with gr.Blocks(
     url_input = gr.Textbox(
         label="Video URL",
         placeholder="Paste your YouTube or Twitch link here",
-        lines=1
+        lines=2
     )
 
     permission_input = gr.Checkbox(
@@ -684,6 +782,7 @@ with gr.Blocks(
             clips_output
         ]
     )
+
 
 app.queue(
     max_size=1,
