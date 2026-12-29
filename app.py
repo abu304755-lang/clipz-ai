@@ -2,10 +2,9 @@
 import os
 import re
 import gc
-import time
-import shutil
-import subprocess
+import textwrap
 import tempfile
+import subprocess
 import traceback
 from pathlib import Path
 from urllib.parse import urlparse
@@ -21,9 +20,11 @@ APP_DIR.mkdir(exist_ok=True)
 MAX_MINUTES = int(os.getenv("MAX_VIDEO_MINUTES", "5"))
 MAX_CLIPS = 5
 CLIP_SECONDS = 30
-MODEL_SIZE = os.getenv("WHISPER_MODEL", "tiny")
-OUTPUT_WIDTH = 540
-OUTPUT_HEIGHT = 960
+
+MODEL_SIZE = os.getenv("WHISPER_MODEL", "tiny.en")
+
+WIDTH = 720
+HEIGHT = 1280
 
 whisper_model = None
 
@@ -39,16 +40,17 @@ def run_command(command):
         stderr=subprocess.PIPE,
         text=True
     )
+
     if result.returncode != 0:
-        raise RuntimeError(
-            "Command failed:\n" + result.stderr[-5000:]
-        )
+        raise RuntimeError(result.stderr[-5000:])
+
     return result.stdout
 
 
 def valid_url(url):
     try:
         host = (urlparse(url.strip()).hostname or "").lower()
+
         return (
             host == "youtube.com"
             or host.endswith(".youtube.com")
@@ -61,14 +63,13 @@ def valid_url(url):
 
 
 def download_video(url, job_dir):
-    output_template = str(job_dir / "source.%(ext)s")
+    template = str(job_dir / "source.%(ext)s")
 
     options = {
-        "format": "best[height<=480]/best[height<=720]/best",
-        "outtmpl": output_template,
+        "format": "best[height<=720]/best",
+        "outtmpl": template,
         "noplaylist": True,
         "quiet": False,
-        "no_warnings": False,
         "socket_timeout": 60,
         "retries": 5,
         "fragment_retries": 5,
@@ -78,16 +79,16 @@ def download_video(url, job_dir):
         "concurrent_fragment_downloads": 1,
         "continuedl": True,
         "merge_output_format": "mp4",
-        "restrictfilenames": True,
         "progress_hooks": [
-            lambda data: log(
-                f"Download: {data.get('status', 'working')} "
-                f"{data.get('_percent_str', '')}"
+            lambda d: log(
+                "Download: " + d.get("_percent_str", "")
+                if d.get("status") == "downloading"
+                else "Download finished."
             )
-        ],
+        ]
     }
 
-    log("Starting video download...")
+    log("Starting download...")
 
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(url.strip(), download=True)
@@ -97,9 +98,7 @@ def download_video(url, job_dir):
         if p.is_file() and p.stat().st_size > 0
     ]
 
-    requested = info.get("requested_downloads") or []
-
-    for item in requested:
+    for item in info.get("requested_downloads") or []:
         if isinstance(item, dict):
             filepath = item.get("filepath") or item.get("_filename")
         elif isinstance(item, (str, os.PathLike)):
@@ -108,39 +107,51 @@ def download_video(url, job_dir):
             filepath = None
 
         if filepath:
-            path = Path(filepath)
-            if path.exists() and path.is_file():
-                candidates.append(path)
+            p = Path(filepath)
+            if p.exists() and p.is_file():
+                candidates.append(p)
 
     candidates = list(dict.fromkeys(candidates))
 
     if not candidates:
-        raise RuntimeError(
-            "Download finished, but no supported video file was found."
-        )
+        raise RuntimeError("Video download finished, but no video file was found.")
 
     video = max(candidates, key=lambda p: p.stat().st_size)
 
-    log(f"Downloaded file: {video}")
+    log(f"Downloaded: {video}")
+
     return video, info.get("title", "Video")
 
 
-def get_duration(video):
+def get_video_info(video):
     output = run_command([
+        "ffprobe",
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height",
+        "-of", "csv=s=x:p=0",
+        str(video)
+    ])
+
+    width, height = output.strip().split("x")
+
+    duration = float(run_command([
         "ffprobe",
         "-v", "error",
         "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1",
         str(video)
-    ])
-    return float(output.strip())
+    ]).strip())
+
+    return int(width), int(height), duration
 
 
 def load_whisper():
     global whisper_model
 
     if whisper_model is None:
-        log("Loading Whisper model...")
+        log(f"Loading Whisper {MODEL_SIZE}...")
+
         whisper_model = WhisperModel(
             MODEL_SIZE,
             device="cpu",
@@ -152,22 +163,24 @@ def load_whisper():
     return whisper_model
 
 
-def extract_audio_chunks(video, job_dir, duration):
-    chunks = []
+def transcribe_video(video, job_dir, duration):
+    model = load_whisper()
+
     chunk_seconds = 60
     total = int((duration + chunk_seconds - 1) // chunk_seconds)
+
+    all_segments = []
 
     for index in range(total):
         start = index * chunk_seconds
         length = min(chunk_seconds, duration - start)
 
-        output = job_dir / f"audio_{index:03d}.wav"
+        audio = job_dir / f"audio_{index}.wav"
 
-        log(f"Extracting audio chunk {index + 1}/{total}...")
+        log(f"Extracting audio {index + 1}/{total}...")
 
         run_command([
-            "ffmpeg",
-            "-y",
+            "ffmpeg", "-y",
             "-ss", str(start),
             "-i", str(video),
             "-t", str(length),
@@ -175,89 +188,71 @@ def extract_audio_chunks(video, job_dir, duration):
             "-ac", "1",
             "-ar", "16000",
             "-c:a", "pcm_s16le",
-            str(output)
+            str(audio)
         ])
 
-        chunks.append((output, start))
+        log(f"Transcribing audio {index + 1}/{total}...")
 
-    return chunks
-
-
-def transcribe_video(video, job_dir, duration):
-    model = load_whisper()
-    chunks = extract_audio_chunks(video, job_dir, duration)
-
-    all_segments = []
-
-    try:
-        for index, (audio_file, offset) in enumerate(chunks):
-            log(f"Transcribing audio chunk {index + 1}/{len(chunks)}...")
-
+        try:
             segments, _ = model.transcribe(
-                str(audio_file),
-                beam_size=1,
+                str(audio),
+                language="en",
+                beam_size=3,
                 vad_filter=True,
                 condition_on_previous_text=False
             )
 
             for segment in segments:
-                text = segment.text.strip()
-                if text:
+                if segment.text.strip():
                     all_segments.append({
-                        "start": segment.start + offset,
-                        "end": segment.end + offset,
-                        "text": text
+                        "start": segment.start + start,
+                        "end": segment.end + start,
+                        "text": segment.text.strip()
                     })
 
-            audio_file.unlink(missing_ok=True)
+        finally:
+            audio.unlink(missing_ok=True)
             gc.collect()
-
-    finally:
-        for audio_file, _ in chunks:
-            audio_file.unlink(missing_ok=True)
 
     return all_segments
 
 
 def find_highlights(segments, duration):
     if not segments:
-        raise RuntimeError(
-            "No speech was detected. This version needs spoken audio "
-            "to find highlights."
-        )
+        raise RuntimeError("No speech detected in this video.")
 
     keywords = [
-        "wow", "what", "crazy", "bro", "no way", "oh my",
-        "let's go", "amazing", "insane", "really", "wait",
-        "goal", "win", "lost", "funny", "help", "run",
-        "fight", "look", "yeah", "no", "yes", "seriously"
+        "wow", "crazy", "bro", "no way", "oh my",
+        "let's go", "amazing", "insane", "wait",
+        "goal", "win", "lost", "funny", "help",
+        "fight", "look", "yeah", "yes", "seriously"
     ]
 
     windows = []
-    step = 10
 
-    for start in range(0, max(1, int(duration)), step):
+    for start in range(0, max(1, int(duration)), 10):
         end = min(start + CLIP_SECONDS, duration)
 
         if end - start < 10:
             continue
 
-        text = " ".join(
-            s["text"]
-            for s in segments
+        spoken = [
+            s for s in segments
             if s["start"] < end and s["end"] > start
-        ).lower()
+        ]
 
-        if not text.strip():
+        content = " ".join(s["text"] for s in spoken).lower()
+
+        if not content:
             continue
 
-        score = len(text.split()) * 0.2
+        score = len(content.split()) * 0.2
 
-        for keyword in keywords:
-            score += text.count(keyword) * 3
+        for word in keywords:
+            score += content.count(word) * 3
 
-        score += text.count("!") * 2
-        score += text.count("?") * 1.5
+        score += content.count("!") * 2
+        score += content.count("?") * 1.5
 
         windows.append({
             "start": float(start),
@@ -265,51 +260,74 @@ def find_highlights(segments, duration):
             "score": score
         })
 
-    windows.sort(key=lambda item: item["score"], reverse=True)
+    windows.sort(key=lambda x: x["score"], reverse=True)
 
     selected = []
 
-    for candidate in windows:
+    for item in windows:
         overlaps = any(
-            abs(candidate["start"] - chosen["start"]) < CLIP_SECONDS
-            for chosen in selected
+            abs(item["start"] - old["start"]) < CLIP_SECONDS
+            for old in selected
         )
 
         if not overlaps:
-            selected.append(candidate)
+            selected.append(item)
 
         if len(selected) >= MAX_CLIPS:
             break
 
-    selected.sort(key=lambda item: item["start"])
+    selected.sort(key=lambda x: x["start"])
+
     return selected
 
 
 def ass_time(seconds):
-    centiseconds = int(seconds * 100)
-    hours = centiseconds // 360000
-    minutes = (centiseconds // 6000) % 60
-    secs = (centiseconds // 100) % 60
-    cs = centiseconds % 100
-    return f"{hours}:{minutes:02}:{secs:02}.{cs:02}"
+    value = int(seconds * 100)
+
+    hours = value // 360000
+    minutes = (value // 6000) % 60
+    secs = (value // 100) % 60
+    centiseconds = value % 100
+
+    return (
+        f"{hours}:{minutes:02}:{secs:02}."
+        f"{centiseconds:02}"
+    )
 
 
-def escape_ass_text(text):
-    text = text.replace("\\", "\\\\")
-    text = text.replace("{", "\\{").replace("}", "\\}")
-    return text.replace("\n", " ")
+def clean_caption(text):
+    text = text.replace("\n", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+
+    return text
 
 
-def create_ass(segments, clip, output):
-    header = """[Script Info]
+def create_ass(segments, clip, output, source_width, source_height):
+    # Calculate where the original video sits on the vertical canvas.
+    scale = min(
+        WIDTH / source_width,
+        HEIGHT / source_height
+    )
+
+    displayed_height = source_height * scale
+    video_top = (HEIGHT - displayed_height) / 2
+    video_bottom = video_top + displayed_height
+
+    # Keep captions inside the original video.
+    bottom_margin = int(HEIGHT - video_bottom + 48)
+
+    # Avoid captions being too close to the top on portrait videos.
+    bottom_margin = max(48, bottom_margin)
+
+    header = f"""[Script Info]
 ScriptType: v4.00+
-PlayResX: 540
-PlayResY: 960
+PlayResX: {WIDTH}
+PlayResY: {HEIGHT}
 WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,30,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,0,2,25,25,100,1
+Style: Default,Arial,42,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,35,35,{bottom_margin},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -324,13 +342,32 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if end <= start:
             continue
 
-        relative_start = start - clip["start"]
-        relative_end = end - clip["start"]
-        text = escape_ass_text(segment["text"])
+        text = clean_caption(segment["text"])
+
+        # Wrap long speech into a maximum of two lines.
+        wrapped = textwrap.wrap(
+            text,
+            width=30,
+            break_long_words=True,
+            break_on_hyphens=False
+        )
+
+        if not wrapped:
+            continue
+
+        wrapped = wrapped[:2]
+        caption = r"\N".join(wrapped)
+
+        caption = (
+            caption.replace("{", r"\{")
+            .replace("}", r"\}")
+        )
 
         lines.append(
-            f"Dialogue: 0,{ass_time(relative_start)},"
-            f"{ass_time(relative_end)},Default,,0,0,0,,{text}\n"
+            f"Dialogue: 0,"
+            f"{ass_time(start - clip['start'])},"
+            f"{ass_time(end - clip['start'])},"
+            f"Default,,0,0,0,,{caption}\n"
         )
 
     output.write_text("".join(lines), encoding="utf-8")
@@ -346,59 +383,83 @@ def render_with_progress(command, duration):
     )
 
     last_percent = -5
-    recent_output = []
+    recent = []
 
     for line in process.stdout:
         line = line.strip()
 
-        if line:
-            recent_output.append(line)
-            recent_output = recent_output[-30:]
+        if not line:
+            continue
 
-        if line.startswith("out_time_ms="):
+        recent.append(line)
+        recent = recent[-30:]
+
+        elapsed = None
+
+        if line.startswith("out_time_us="):
             try:
                 elapsed = int(line.split("=", 1)[1]) / 1000000
-                percent = min(100, int(elapsed / duration * 100))
-
-                if percent >= last_percent + 5:
-                    log(f"Rendering progress: {percent}%")
-                    last_percent = percent
-            except (ValueError, ZeroDivisionError):
+            except ValueError:
                 pass
 
-        elif line == "progress=end":
-            log("FFmpeg finished rendering.")
+        elif line.startswith("out_time_ms="):
+            try:
+                elapsed = int(line.split("=", 1)[1]) / 1000000
+            except ValueError:
+                pass
+
+        if elapsed is not None and duration > 0:
+            percent = min(100, int(elapsed / duration * 100))
+
+            if percent >= last_percent + 5:
+                log(f"Rendering: {percent}%")
+                last_percent = percent
+
+        if line == "progress=end":
+            log("FFmpeg completed.")
 
     process.wait()
 
     if process.returncode != 0:
         raise RuntimeError(
-            "FFmpeg rendering failed:\n" + "\n".join(recent_output[-20:])
+            "FFmpeg error:\n" + "\n".join(recent[-20:])
         )
 
 
-def render_clip(video, clip, segments, job_dir, number):
+def render_clip(
+    video,
+    clip,
+    segments,
+    job_dir,
+    number,
+    source_width,
+    source_height
+):
     output = job_dir / f"clip_{number}.mp4"
     subtitle = job_dir / f"captions_{number}.ass"
 
-    create_ass(segments, clip, subtitle)
-
-    clip_duration = clip["end"] - clip["start"]
+    create_ass(
+        segments,
+        clip,
+        subtitle,
+        source_width,
+        source_height
+    )
 
     subtitle_path = str(subtitle).replace("\\", "/")
     subtitle_path = subtitle_path.replace(":", r"\:")
     subtitle_path = subtitle_path.replace("'", r"\'")
     subtitle_path = subtitle_path.replace(",", r"\,")
 
-    filter_complex = (
+    filters = (
         "[0:v]split=2[bg][fg];"
         "[bg]"
-        f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:"
+        f"scale={WIDTH}:{HEIGHT}:"
         "force_original_aspect_ratio=increase,"
-        f"crop={OUTPUT_WIDTH}:{OUTPUT_HEIGHT},"
+        f"crop={WIDTH}:{HEIGHT},"
         "boxblur=8:2[background];"
         "[fg]"
-        f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:"
+        f"scale={WIDTH}:{HEIGHT}:"
         "force_original_aspect_ratio=decrease"
         "[foreground];"
         "[background][foreground]"
@@ -407,22 +468,24 @@ def render_clip(video, clip, segments, job_dir, number):
         "[v]"
     )
 
+    duration = clip["end"] - clip["start"]
+
     command = [
         "ffmpeg",
         "-y",
         "-ss", str(clip["start"]),
         "-i", str(video),
-        "-t", str(clip_duration),
-        "-filter_complex", filter_complex,
+        "-t", str(duration),
+        "-filter_complex", filters,
         "-map", "[v]",
         "-map", "0:a?",
         "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-threads", "1",
-        "-crf", "28",
+        "-preset", "veryfast",
+        "-threads", "2",
+        "-crf", "21",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
-        "-b:a", "80k",
+        "-b:a", "128k",
         "-movflags", "+faststart",
         "-progress", "pipe:1",
         "-nostats",
@@ -430,13 +493,15 @@ def render_clip(video, clip, segments, job_dir, number):
     ]
 
     log(f"Rendering clip {number}...")
-    render_with_progress(command, clip_duration)
+
+    render_with_progress(command, duration)
 
     if not output.exists() or output.stat().st_size == 0:
         raise RuntimeError(f"Clip {number} was not created.")
 
-    log(f"Clip {number} completed: {output}")
-    return output
+    log(f"Clip {number} completed.")
+
+    return str(output)
 
 
 def process_video(url, permission, progress=gr.Progress()):
@@ -447,39 +512,46 @@ def process_video(url, permission, progress=gr.Progress()):
         )
 
     if not valid_url(url):
-        raise gr.Error("Please enter a valid YouTube or Twitch URL.")
+        raise gr.Error("Enter a valid YouTube or Twitch URL.")
 
     job_dir = Path(tempfile.mkdtemp(prefix="job_", dir=APP_DIR))
 
     try:
         progress(0.05, desc="Downloading video...")
+
         video, title = download_video(url, job_dir)
 
         progress(0.20, desc="Checking video...")
-        duration = get_duration(video)
+
+        source_width, source_height, duration = get_video_info(video)
+
+        log(f"Video: {title}")
+        log(f"Source resolution: {source_width}x{source_height}")
+        log(f"Duration: {duration:.1f} seconds")
 
         if duration <= 0:
-            raise RuntimeError("Could not read video duration.")
+            raise RuntimeError("Invalid video duration.")
 
         if duration > MAX_MINUTES * 60:
             raise RuntimeError(
                 f"Video is {duration / 60:.1f} minutes long. "
-                f"Maximum allowed is {MAX_MINUTES} minutes on this setup."
+                f"Maximum is {MAX_MINUTES} minutes."
             )
 
-        log(f"Processing video: {title}")
-        log(f"Video duration: {duration:.1f} seconds")
+        progress(0.30, desc="Transcribing English audio...")
 
-        progress(0.30, desc="Transcribing audio...")
-        segments = transcribe_video(video, job_dir, duration)
+        segments = transcribe_video(
+            video,
+            job_dir,
+            duration
+        )
 
         progress(0.55, desc="Finding highlights...")
+
         highlights = find_highlights(segments, duration)
 
         if not highlights:
-            raise RuntimeError(
-                "Could not find suitable spoken highlights in this video."
-            )
+            raise RuntimeError("No suitable highlights found.")
 
         outputs = []
 
@@ -489,17 +561,24 @@ def process_video(url, permission, progress=gr.Progress()):
                 desc=f"Rendering clip {index}/{len(highlights)}..."
             )
 
-            output = render_clip(
-                video, clip, segments, job_dir, index
+            result = render_clip(
+                video,
+                clip,
+                segments,
+                job_dir,
+                index,
+                source_width,
+                source_height
             )
-            outputs.append(str(output))
+
+            outputs.append(result)
 
         progress(1.0, desc="Finished!")
 
-        log(f"Successfully created {len(outputs)} clips.")
+        log(f"Created {len(outputs)} clips.")
 
         return (
-            f"Finished! Created {len(outputs)} clips.",
+            f"Success! Created {len(outputs)} clips.",
             outputs
         )
 
@@ -517,21 +596,25 @@ with gr.Blocks(title="Clipz AI") as demo:
         """
         # ✂️ Clipz AI
 
-        Turn your permitted YouTube or Twitch videos into vertical clips.
+        Turn your permitted YouTube and Twitch videos into vertical clips.
 
-        **Paste a video URL, confirm your permission, and create clips.**
+        - 720 × 1280 output
+        - English captions
+        - Captions positioned inside the video
+        - Original audio
+        - Up to 5 clips
         """
     )
 
     url_input = gr.Textbox(
-        label="YouTube or Twitch video URL",
-        placeholder="Paste your video URL here..."
+        label="YouTube or Twitch URL",
+        placeholder="Paste your video URL..."
     )
 
     permission = gr.Checkbox(
         label=(
-            "I own this video or have permission to download, edit "
-            "and publish it."
+            "I own this video or have permission to download, "
+            "edit and publish it."
         )
     )
 
@@ -546,7 +629,7 @@ with gr.Blocks(title="Clipz AI") as demo:
     )
 
     clips = gr.Files(
-        label="Your generated clips",
+        label="Your clips",
         file_types=[".mp4"]
     )
 
@@ -556,10 +639,12 @@ with gr.Blocks(title="Clipz AI") as demo:
         outputs=[status, clips]
     )
 
+
 demo.queue(
     max_size=1,
     default_concurrency_limit=1
 )
+
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
